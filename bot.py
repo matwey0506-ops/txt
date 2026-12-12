@@ -1,10 +1,11 @@
 # Sakura Bloom. Установка: pip install pyTelegramBotAPI   Запуск: python bot.py
-import json, math, random, re, sqlite3, threading, time
+import json, math, os, random, re, sqlite3, threading, time
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import requests, telebot
 from telebot.types import ChatPermissions
 
-BOT_TOKEN = "8756259778:AAEvrVWCtpWyjDpAbGs3x9SpQZdQYgGH2kc"
-OPENROUTER_KEY = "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"   # без ключа всё работает, кроме ИИ
+BOT_TOKEN = os.environ["BOT_TOKEN"].strip()            # задаётся в Render → Environment
+OPENROUTER_KEY = os.environ.get("OPENROUTER_KEY", "ВСТАВЬ").strip()   # без ключа не работает только ИИ
 
 bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 db = sqlite3.connect("sakura.db", check_same_thread=False)
@@ -336,6 +337,17 @@ def reminders():
         for _, c, text in due:
             try: bot.send_message(c, text)
             except Exception as e: print(e)
+
+class Ping(BaseHTTPRequestHandler):
+    def do_HEAD(self):
+        self.send_response(200); self.end_headers()
+    def do_GET(self):
+        self.do_HEAD(); self.wfile.write(b"ok")
+    def log_message(self, *a): pass
+
+# Render (Web Service) ждёт открытый порт
+web = HTTPServer(("0.0.0.0", int(os.environ.get("PORT", 10000))), Ping)
+threading.Thread(target=web.serve_forever, daemon=True).start()
 
 me = bot.get_me()
 bot.remove_webhook()
