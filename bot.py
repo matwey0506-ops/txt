@@ -120,6 +120,8 @@ def ask_ai(m, s, admin, past):
         r = requests.post("https://openrouter.ai/api/v1/chat/completions", timeout=40,
                           headers={"Authorization": "Bearer " + OPENROUTER_KEY},
                           json={"model": "openrouter/free", "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}]})
+        if not r.ok or "choices" not in r.json():
+            print("OpenRouter:", r.status_code, r.text[:500])
         out = r.json()["choices"][0]["message"]["content"]
         tag = re.search(r"\[(варн|мут|кик|бан|дел)\]", out)
         out = re.sub(r"\[(варн|мут|кик|бан|дел)\]", "", out).strip()
@@ -131,6 +133,8 @@ def ask_ai(m, s, admin, past):
         print(e); bot.reply_to(m, "мозги подвисли, повтори")
 
 def handle(m):
+    # в темах «ответ» на заголовок темы не является настоящим ответом
+    if m.reply_to_message and m.reply_to_message.forum_topic_created: m.reply_to_message = None
     c, p, s = m.chat.id, m.from_user, cfg(m.chat.id)
     group = m.chat.type != "private"
     if m.new_chat_members or m.left_chat_member:
