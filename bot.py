@@ -1,6 +1,6 @@
 # Бот оплаты Trixx Plus. pip install requests firebase-admin
 # Переменная BOT_TOKEN (от @BotFather) и файл serviceAccount.json (Firebase → Project settings → Service accounts)
-import os, re, time, json, hashlib, requests, firebase_admin
+import os, re, time, json, threading, hashlib, requests, firebase_admin
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from firebase_admin import credentials, firestore, auth
 
@@ -29,7 +29,7 @@ THEMES = {'aurora': '#fs{background:linear-gradient(135deg,var(--g1),var(--pc),v
 COMMANDS = [
     ("start", "Начать"), ("plus", "Купить или получить Plus"), ("status", "Моя подписка"),
     ("cancel", "Отключить автопродление"), ("resume", "Включить автопродление"),
-    ("help", "Инструкция и частые вопросы"), ("terms", "Условия"), ("privacy", "Политика конфиденциальности"), ("paysupport", "Проблема с оплатой")]
+    ("help", "Инструкция и частые вопросы"), ("terms", "Условия"), ("privacy", "Политика конфиденциальности"), ("notify", "Уведомления Telegram"), ("unnotify", "Отключить уведомления"), ("paysupport", "Проблема с оплатой")]
 
 HELP = f"""📖 Инструкция
 
@@ -43,6 +43,11 @@ HELP = f"""📖 Инструкция
 ЧТО ДАЁТ PLUS
 Slowed и Speed up*, эквалайзер и бас*, живые темы, итоги месяца, два цвета и значок. Срок 30 дней.
 * зависит от режима плеера, телефона и сети, подробности на сайте.
+
+УВЕДОМЛЕНИЯ
+Бот может писать о заявках в друзья, приглашениях слушать вместе и скором окончании Plus.
+Включить: сайт → Настройки → Ещё → «Подключить».
+Отключить: /unnotify
 
 АВТОПРОДЛЕНИЕ
 Каждые 30 дней Telegram сам списывает {PRICE} ⭐.
@@ -84,12 +89,14 @@ Email аккаунта сайта бот читает, чтобы показат
 
 ЧТО ХРАНИТ САЙТ
 Email для входа, плейлисты, историю прослушивания, подписки на артистов и другие данные, которые вы добавляете. Пароль обрабатывает Firebase (Google).
+Администратор сайта видит email, дату регистрации, статус Plus, количество избранного и плейлистов и любимых артистов. Содержимое плейлистов и переписки он в панели не смотрит.
 
 ГДЕ
 База данных: Firebase (Google). Бот работает на Render. Оплата проходит через Telegram.
 
 УДАЛЕНИЕ ДАННЫХ
 Напишите {SUPPORT} и укажите email аккаунта. Перед этим отключите автопродление: /cancel.
+Если вы включили уведомления, бот хранит ваш чат Telegram, чтобы их отправлять. Отключить: /unnotify.
 Мы не продаём ваши данные."""
 
 NEED_SITE = "Сначала откройте сайт: Настройки → Plus → кнопка со звездой. Так я узнаю ваш аккаунт."
@@ -181,6 +188,15 @@ def handle(u):
         return db.collection("plus").document(r["invoice_payload"]).set({"until": 0})
 
     words = text.split()
+    if words and words[0].split("@")[0].lower() == "/start" and len(words) > 1 and words[1].startswith("notify_"):
+        key = words[1][7:]
+        tok = db.collection("linktokens").document(key)
+        d = tok.get().to_dict() if re.fullmatch(r"[a-f0-9]{32}", key) else None
+        if not d or time.time() * 1000 - d.get("ts", 0) > 3600000:
+            return say(chat, "Ссылка устарела. Нажмите «Подключить» на сайте ещё раз.")
+        db.collection("links").document(d["uid"]).set({"chat": chat, "ts": int(time.time() * 1000)})
+        tok.delete()
+        return say(chat, "🔔 Уведомления включены. Отключить: /unnotify")
     cmd = words[0].split("@")[0].lower() if words else ""
     saved = db.collection("tg").document(str(chat))
     if cmd == "/start" and len(words) > 1 and re.fullmatch(r"[A-Za-z0-9]{10,64}", words[1]):
@@ -192,6 +208,14 @@ def handle(u):
         status(chat)
     elif cmd in ("/cancel", "/resume"):
         renewal(chat, cmd == "/cancel")
+    elif cmd == "/notify":
+        on = any(True for _ in db.collection("links").where("chat", "==", chat).stream())
+        say(chat, "🔔 Уведомления включены. Отключить: /unnotify" if on else
+            "Уведомления выключены. Включить: сайт → Настройки → Ещё → «Подключить».")
+    elif cmd == "/unnotify":
+        for d in db.collection("links").where("chat", "==", chat).stream():
+            d.reference.delete()
+        say(chat, "Уведомления отключены. Включить снова можно на сайте.")
     elif cmd == "/terms":
         say(chat, TERMS)
     elif cmd == "/privacy":
@@ -213,6 +237,52 @@ for doc in db.collection("free").stream():
     if doc.id not in FREE:
         revoke_free(doc.to_dict()["uid"])
         doc.reference.delete()
+
+SITE_URL = os.environ.get("SITE_URL", "")  # адрес сайта, чтобы в приглашении была ссылка
+
+def push(doc):
+    d = doc.to_dict()
+    try:
+        link = db.collection("links").document(d["to"]).get().to_dict()
+        if link and time.time() * 1000 - d.get("ts", 0) < 86400000:
+            who = (db.collection("profiles").document(d["from"]).get().to_dict() or {}).get("name") or "Друг"
+            code = d.get("code", "")
+            text = {
+                "request": f"👋 {who} хочет добавить вас в друзья. Откройте сайт → Друзья.",
+                "accepted": f"✅ {who} принял(а) вашу заявку в друзья.",
+                "room": f"🎧 {who} зовёт слушать вместе! Код комнаты: {code}\n"
+                        + (f"{SITE_URL}#room-{code}" if SITE_URL else "Сайт → Друзья → Слушать вместе."),
+            }.get(d.get("kind"))
+            if text:
+                say(link["chat"], text)
+    except Exception as e:
+        print("Уведомление:", type(e).__name__, flush=True)
+    finally:
+        doc.reference.delete()
+
+def on_notify(docs, changes, read_time):
+    for c in changes:
+        if c.type.name == "ADDED":
+            push(c.document)
+
+db.collection("notify").where("sent", "==", False).on_snapshot(on_notify)
+
+def remind():  # за 3 дня до конца срока
+    while True:
+        try:
+            now = time.time() * 1000
+            for doc in db.collection("plus").where("until", ">", now).where("until", "<", now + 259200000).stream():
+                d = doc.to_dict()
+                if d.get("free") or d.get("warned") == d["until"] or not d.get("tg"):
+                    continue
+                day = time.strftime("%d.%m.%Y", time.gmtime(d["until"] / 1000))
+                say(d["tg"], f"⏳ Trixx Plus действует до {day}. Если автопродление включено, спишется {PRICE} ⭐. Не нужно? Отправьте /cancel.")
+                doc.reference.update({"warned": d["until"]})
+        except Exception as e:
+            print("Напоминание:", type(e).__name__, flush=True)
+        time.sleep(3600)
+
+threading.Thread(target=remind, daemon=True).start()
 
 SECRET = hashlib.sha256(os.environ["BOT_TOKEN"].encode()).hexdigest()  # проверка, что пишет Telegram
 
